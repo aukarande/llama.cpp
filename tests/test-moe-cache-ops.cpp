@@ -1122,24 +1122,29 @@ static size_t sum_host_context_bytes(const llama_context * ctx) {
 
 static bool eval_and_check_nmse(
         llama_context * ctx, const uint32_t * chunks, size_t n_chunks, int n_vocab,
-        const std::vector<std::vector<float>> & ref_logits, const char * name, double max_nmse, std::string & err) {
-    int pos = 0;
+        const std::vector<std::vector<float>> * ref_logits, llama_context * ctx_ref,
+        const char * name, double max_nmse, std::string & err, int pos = 0) {
     for (size_t ic = 0; ic < n_chunks; ++ic) {
         const uint32_t n = chunks[ic];
-        common_batch batch(ctx);
-        for (uint32_t i = 0; i < n; ++i) {
-            batch.add((pos + i) % n_vocab, pos + i, 0, true);
-        }
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-            err = std::string(name) + ": decode failed at position " + std::to_string(pos);
-            return false;
+        for (llama_context * cur : { ctx_ref, ctx }) {
+            if (!cur) {
+                continue;
+            }
+            common_batch batch(cur);
+            for (uint32_t i = 0; i < n; ++i) {
+                batch.add((pos + i) % n_vocab, pos + i, 0, true);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = std::string(name) + ": decode failed at position " + std::to_string(pos);
+                return false;
+            }
         }
         double error = 0.0;
         double norm  = 0.0;
         for (uint32_t i = 0; i < n; ++i) {
             const float * out = llama_get_logits_ith(ctx, i);
-            const float * r   = ref_logits[pos + i].data();
-            if (!out) {
+            const float * r   = ctx_ref ? llama_get_logits_ith(ctx_ref, i) : (*ref_logits)[pos + i].data();
+            if (!out || !r) {
                 err = std::string(name) + ": missing logits";
                 return false;
             }
@@ -1231,13 +1236,15 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         size_t       host_size;
         bool         expect_enabled;
         bool         expect_hits;
+        bool         expect_large_hits;
+        bool         expect_no_large_fills;
         bool         check_no_alloc;
     };
-    // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
+    // 1 expert across 2 F32 projections (gate_up + down) is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
     const cfg configs[] = {
-        { "lru",       16*1024*1024, true,  true,  true  },
-        { "overflow",      768*1024, true,  false, false },
-        { "too_small",      16*1024, false, false, false },
+        { "lru",       16*1024*1024, true,  true,  true,  false, true  },
+        { "overflow",      768*1024, true,  false, false, true,  false },
+        { "too_small",      16*1024, false, false, false, true,  false },
     };
 
     const size_t ref_host_ctx_bytes = sum_host_context_bytes(ctx_ref.get());
@@ -1273,13 +1280,14 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
             }
         }
 
-        if (!eval_and_check_nmse(ctx.get(), chunks, std::size(chunks), n_vocab, ref_logits, c.name, 1e-5, err)) {
+        if (!eval_and_check_nmse(ctx.get(), chunks, std::size(chunks), n_vocab, &ref_logits, nullptr, c.name, 1e-5, err)) {
             return TEST_FAIL;
         }
 
         const auto info = llama_test_get_moe_cache_host_info(ctx.get());
         if (!c.expect_enabled) {
-            if (info.n_groups != 0 || info.n_slots != 0 || info.hits != 0 || info.misses != 0) {
+            if (info.n_groups != 0 || info.n_slots != 0 || info.hits != 0 || info.misses != 0 ||
+                    info.large_hits != 0 || info.large_fills != 0) {
                 err = std::string(c.name) + ": expected host cache disabled, got groups=" + std::to_string(info.n_groups);
                 return TEST_FAIL;
             }
@@ -1293,6 +1301,59 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         if (c.expect_hits && info.hits == 0) {
             err = std::string(c.name) + ": expected host RAM cache hits, got 0";
             return TEST_FAIL;
+        }
+        if (c.expect_large_hits && info.large_hits == 0) {
+            err = std::string(c.name) + ": expected large-batch host RAM hits, got 0";
+            return TEST_FAIL;
+        }
+        if (c.expect_no_large_fills && info.large_fills != 0) {
+            err = std::string(c.name) + ": expected 0 large-batch fills on full cache, got " + std::to_string(info.large_fills);
+            return TEST_FAIL;
+        }
+    }
+
+    // cold prompt first: large batch warms empty host slots, decode hits them, second large batch hits without evicting
+    {
+        const uint32_t cold_chunks[] = { 70, 1, 1, 2, 70 };
+        llama_context_params cp_cold = cp_base;
+        cp_cold.moe_cache_host_size  = 16*1024*1024;
+
+        llama_context_ptr ctx_cold_ref(llama_init_from_model(model.get(), cp_base));
+        llama_context_ptr ctx_cold(llama_init_from_model(model.get(), cp_cold));
+        if (!ctx_cold_ref || !ctx_cold) {
+            err = "cold_prompt: failed to create contexts";
+            return TEST_FAIL;
+        }
+
+        int pos = 0;
+        for (size_t ci = 0; ci < std::size(cold_chunks); ++ci) {
+            if (!eval_and_check_nmse(ctx_cold.get(), &cold_chunks[ci], 1, n_vocab, nullptr, ctx_cold_ref.get(), "cold_prompt", 1e-5, err, pos)) {
+                return TEST_FAIL;
+            }
+            pos += cold_chunks[ci];
+
+            const auto info = llama_test_get_moe_cache_host_info(ctx_cold.get());
+            // borrow_model_meta uses fused gate_up_exps + down_exps (2 projections per slot)
+            const size_t full_fills = (size_t) info.n_slots * 2;
+            if (ci == 0) {
+                if (info.n_slots <= 0 || info.large_fills != full_fills || info.large_hits != 0) {
+                    err = "cold_prompt: step 0 expected large_fills=" + std::to_string(full_fills) +
+                        " and large_hits=0, got fills=" + std::to_string(info.large_fills) +
+                        ", hits=" + std::to_string(info.large_hits);
+                    return TEST_FAIL;
+                }
+            } else if (ci == 3) {
+                if (info.hits == 0) {
+                    err = "cold_prompt: expected decode host RAM hits after cold prompt warming, got 0";
+                    return TEST_FAIL;
+                }
+            } else if (ci == 4) {
+                if (info.large_hits == 0 || info.large_fills != full_fills) {
+                    err = "cold_prompt: step 4 expected large_hits>0 and large_fills=" + std::to_string(full_fills) +
+                        ", got hits=" + std::to_string(info.large_hits) + ", fills=" + std::to_string(info.large_fills);
+                    return TEST_FAIL;
+                }
+            }
         }
     }
 
