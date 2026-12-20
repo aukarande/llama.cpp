@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -58,7 +59,7 @@ public:
     // host_size is an optional bounded host RAM cache backing the GPU cache (0 = disabled)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
-            size_t size, float cpu_share, size_t host_size = 0);
+            size_t size, float cpu_share, size_t host_size = 0, const std::string & host_seed_path = "");
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache

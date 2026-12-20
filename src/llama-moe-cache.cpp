@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -369,6 +370,17 @@ struct moe_cache_lru {
         int32_t slot; // host slot, or -1 if bypassed (batch exceeds n_slots)
         bool    miss; // true if the caller must fill this slot
     };
+
+    void seed_slot(int32_t il, int32_t e, int32_t slot) {
+        GGML_ASSERT(il >= 0 && (size_t) il < slot_map.size());
+        GGML_ASSERT(e >= 0 && e < n_expert);
+        GGML_ASSERT(slot >= 0 && slot < n_slots);
+        GGML_ASSERT(key_of[slot] < 0);
+        slot_map[il][e] = slot;
+        key_of[slot]    = make_key(il, e);
+        n_filled++;
+        move(slot, 0);
+    }
 
     // resolve host cache requests for layer il while pinning all experts in the pass against eviction
     void plan_host(int32_t il, const int32_t * req, size_t n_req, int64_t n_tokens,
@@ -1342,6 +1354,8 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     size_t host_size = 0;
+    std::string host_seed_path;
+    bool no_alloc_ctx = false;
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1441,9 +1455,9 @@ struct llama_moe_cache::impl {
     int32_t n_layer_main = 0; // without the nextn layers
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
-            size_t size, float cpu_share, size_t host_size) :
+            size_t size, float cpu_share, size_t host_size, const std::string & host_seed_path) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            host_size(host_size), n_layer_main((int32_t) model.hparams.n_layer()) {
+            host_size(host_size), host_seed_path(host_seed_path), no_alloc_ctx(no_alloc), n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1880,6 +1894,9 @@ struct llama_moe_cache::impl {
                             (double) g.ram.n_slots/(g.layers.size()*n_expert_used));
                     }
                 }
+                if (!host_seed_path.empty()) {
+                    seed_host_cache();
+                }
             }
         }
 
@@ -2225,6 +2242,220 @@ struct llama_moe_cache::impl {
         }
     }
 
+    struct host_seed_header {
+        char     magic[8]; // "LMCS0001"
+        uint32_t n_layer;
+        uint32_t n_expert;
+        uint32_t n_runs;
+        uint32_t reserved;
+    };
+
+    enum class seed_load_status {
+        OK,
+        MISSING,
+        INVALID,
+    };
+
+    static seed_load_status load_host_seed_file(const std::string & path, size_t n_layer, size_t n_expert,
+            std::vector<float> & scores, uint32_t & n_runs) {
+        FILE * f = fopen(path.c_str(), "rb");
+        if (f == nullptr) {
+            return errno == ENOENT ? seed_load_status::MISSING : seed_load_status::INVALID;
+        }
+        host_seed_header hdr = {};
+        const bool hdr_ok = fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+            memcmp(hdr.magic, "LMCS0001", 8) == 0 &&
+            hdr.n_layer == n_layer &&
+            hdr.n_expert == n_expert;
+        if (!hdr_ok || (n_layer > 0 && n_expert > SIZE_MAX/n_layer)) {
+            fclose(f);
+            return seed_load_status::INVALID;
+        }
+        const size_t count = n_layer*n_expert;
+        if (count > SIZE_MAX/sizeof(float)) {
+            fclose(f);
+            return seed_load_status::INVALID;
+        }
+        std::vector<float> tmp(count);
+        const bool data_ok = (count == 0 || fread(tmp.data(), sizeof(float), count, f) == count) && fgetc(f) == EOF;
+        fclose(f);
+        if (!data_ok) {
+            return seed_load_status::INVALID;
+        }
+        for (float v : tmp) {
+            if (!std::isfinite(v) || v < 0.0f) {
+                return seed_load_status::INVALID;
+            }
+        }
+        scores = std::move(tmp);
+        n_runs = hdr.n_runs;
+        return seed_load_status::OK;
+    }
+
+    int32_t seed_n_expert() const {
+        int32_t n = 0;
+        for (const group & g : groups) {
+            n = std::max(n, g.lru.n_expert);
+        }
+        return n;
+    }
+
+    void seed_host_cache() {
+        const int32_t n_exp_max = seed_n_expert();
+        if (n_exp_max <= 0) {
+            return;
+        }
+        std::vector<float> scores;
+        uint32_t n_runs = 0;
+        const seed_load_status st = load_host_seed_file(host_seed_path, layers.size(), (size_t) n_exp_max, scores, n_runs);
+        if (st == seed_load_status::MISSING) {
+            LLAMA_LOG_INFO("%s: host RAM seed %s not found, will save on exit\n", __func__, host_seed_path.c_str());
+            return;
+        }
+        if (st != seed_load_status::OK) {
+            LLAMA_LOG_WARN("%s: ignoring invalid or mismatched host RAM seed %s\n", __func__, host_seed_path.c_str());
+            return;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        std::vector<moe_cache_reader::host_read> seed_reads;
+        int32_t total_seeded = 0;
+        int32_t total_slots  = 0;
+        size_t  total_bytes  = 0;
+
+        struct cand {
+            float   score;
+            int32_t il_key;
+            int32_t il;
+            int32_t expert;
+        };
+
+        for (group & g : groups) {
+            if (g.ram.n_slots <= 0) {
+                continue;
+            }
+            total_slots += g.ram.n_slots;
+
+            std::unordered_set<int32_t> seen_keys;
+            std::vector<cand> cands;
+            for (int32_t il : g.layers) {
+                const int32_t il_key = host_layer_key(il);
+                if (!seen_keys.insert(il_key).second) {
+                    continue;
+                }
+                const float * row = scores.data() + (size_t) il_key*(size_t) n_exp_max;
+                for (int32_t e = 0; e < g.ram.lru.n_expert; ++e) {
+                    if (row[e] > 0.0f) {
+                        cands.push_back({ row[e], il_key, il, e });
+                    }
+                }
+            }
+            if (cands.empty()) {
+                continue;
+            }
+            std::stable_sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+                return a.score > b.score;
+            });
+
+            const int32_t n_seed = std::min((int32_t) cands.size(), g.ram.n_slots);
+            // insert weakest first so the least-hot seeded expert sits at head[0] and evicts first
+            for (int32_t s = 0; s < n_seed; ++s) {
+                const cand & c = cands[(size_t) (n_seed - 1 - s)];
+                g.ram.lru.seed_slot(c.il_key, c.expert, s);
+                const layer & l = layers[c.il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    const size_t expert_size = w->nb[2];
+                    uint8_t       * dst_ptr  = g.ram.slot_ptr(ip, s);
+                    const uint8_t * src_ptr  = (const uint8_t *) w->data + (size_t) c.expert*expert_size;
+                    if (reader && !pins.has(w)) {
+                        seed_reads.push_back({ dst_ptr, src_ptr, expert_size, nullptr, 0 });
+                    } else {
+                        memcpy(dst_ptr, src_ptr, expert_size);
+                    }
+                    total_bytes += expert_size;
+                }
+            }
+            total_seeded += n_seed;
+        }
+
+        if (!seed_reads.empty()) {
+            // sort by source address so direct I/O streams forward through the model files
+            std::sort(seed_reads.begin(), seed_reads.end(), [](const auto & a, const auto & b) {
+                return a.src < b.src;
+            });
+            reader->read_to_host(nullptr, seed_reads);
+        }
+
+        const double secs = (ggml_time_us() - t0)/1e6;
+        const double gib  = total_bytes/1024.0/1024.0/1024.0;
+        LLAMA_LOG_INFO("%s: host RAM seed loaded %d/%d slots (%.2f MiB, %u prior runs) from %s in %.2f s (%.2f GiB/s)\n",
+            __func__, total_seeded, total_slots, total_bytes/1024.0/1024.0, n_runs, host_seed_path.c_str(),
+            secs, secs > 0.0 ? gib/secs : 0.0);
+    }
+
+    void save_host_seed() {
+        const int32_t n_exp_max = seed_n_expert();
+        if (n_exp_max <= 0 || (layers.size() > 0 && (size_t) n_exp_max > SIZE_MAX/layers.size())) {
+            return;
+        }
+        const size_t count = layers.size()*(size_t) n_exp_max;
+        std::vector<float> cur(count, 0.0f);
+        bool any_used = false;
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                if (g.lru.clock[il] <= 0) {
+                    continue;
+                }
+                const int32_t il_key = host_layer_key(il);
+                for (int32_t e = 0; e < g.lru.n_expert; ++e) {
+                    const int32_t key = g.lru.make_key(il, e);
+                    if (g.lru.last_use[key] < 0) {
+                        continue;
+                    }
+                    const float v = g.lru.crf[key]*moe_cache_lru::decay(g.lru.clock[il] - g.lru.last_use[key]);
+                    if (std::isfinite(v) && v > 0.0f) {
+                        cur[(size_t) il_key*(size_t) n_exp_max + (size_t) e] += v;
+                        any_used = true;
+                    }
+                }
+            }
+        }
+        if (!any_used) {
+            return;
+        }
+
+        std::vector<float> prev;
+        uint32_t n_runs = 0;
+        if (load_host_seed_file(host_seed_path, layers.size(), (size_t) n_exp_max, prev, n_runs) == seed_load_status::OK) {
+            for (size_t i = 0; i < count; ++i) {
+                const float sum = cur[i] + prev[i];
+                cur[i] = std::isfinite(sum) ? sum : std::numeric_limits<float>::max();
+            }
+        }
+        if (n_runs < UINT32_MAX) {
+            n_runs++;
+        }
+
+        FILE * f = fopen(host_seed_path.c_str(), "wb");
+        if (f == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to save host RAM seed to %s\n", __func__, host_seed_path.c_str());
+            return;
+        }
+        host_seed_header hdr = {};
+        memcpy(hdr.magic, "LMCS0001", 8);
+        hdr.n_layer  = (uint32_t) layers.size();
+        hdr.n_expert = (uint32_t) n_exp_max;
+        hdr.n_runs   = n_runs;
+        const bool ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+            (count == 0 || fwrite(cur.data(), sizeof(float), count, f) == count);
+        if (fclose(f) != 0 || !ok) {
+            LLAMA_LOG_WARN("%s: failed to write host RAM seed to %s\n", __func__, host_seed_path.c_str());
+        } else {
+            LLAMA_LOG_INFO("%s: saved host RAM seed to %s (%u runs)\n", __func__, host_seed_path.c_str(), n_runs);
+        }
+    }
+
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const {
         return devices[groups[layers[il].ig].id].backend;
@@ -2272,6 +2503,9 @@ struct llama_moe_cache::impl {
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
             download(g);
+        }
+        if (!no_alloc_ctx && !host_seed_path.empty() && has_host_cache()) {
+            save_host_seed();
         }
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
@@ -3666,8 +3900,8 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
-        size_t size, float cpu_share, size_t host_size) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, host_size)) {
+        size_t size, float cpu_share, size_t host_size, const std::string & host_seed_path) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, host_size, host_seed_path)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

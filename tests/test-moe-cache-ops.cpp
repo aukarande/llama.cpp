@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <string>
@@ -1293,6 +1294,69 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         if (c.expect_hits && info.hits == 0) {
             err = std::string(c.name) + ": expected host RAM cache hits, got 0";
             return TEST_FAIL;
+        }
+    }
+
+    // seed save/load and corrupt-file fallback
+    {
+        const std::string seed_name = "llama_test_moe_cache_host_" + std::to_string((uintptr_t) &cp_base) + ".seed";
+        const std::string seed_path = (std::filesystem::temp_directory_path() / seed_name).string();
+        struct seed_cleanup {
+            std::string path;
+            ~seed_cleanup() { std::remove(path.c_str()); }
+        } cleanup{ seed_path };
+        std::remove(seed_path.c_str());
+
+        llama_context_params cp = cp_base;
+        cp.moe_cache_host_size = 16*1024*1024;
+        cp.moe_cache_host_seed = seed_path.c_str();
+
+        // run 1: cold start, record hot experts to seed file on destruction
+        {
+            llama_context_ptr ctx1(llama_init_from_model(model.get(), cp));
+            if (!ctx1) {
+                err = "host_seed: failed to create recording context";
+                return TEST_FAIL;
+            }
+            if (!eval_and_check_nmse(ctx1.get(), chunks, 2, n_vocab, ref_logits, "host_seed_record", 1e-5, err)) {
+                return TEST_FAIL;
+            }
+        }
+
+        // run 2: warm-seeded start must hit RAM on token 0 with zero misses and matching logits
+        {
+            llama_context_ptr ctx2(llama_init_from_model(model.get(), cp));
+            if (!ctx2) {
+                err = "host_seed: failed to create seeded context";
+                return TEST_FAIL;
+            }
+            if (!eval_and_check_nmse(ctx2.get(), chunks, 1, n_vocab, ref_logits, "host_seed", 1e-5, err)) {
+                return TEST_FAIL;
+            }
+            const auto info = llama_test_get_moe_cache_host_info(ctx2.get());
+            if (info.hits == 0 || info.misses != 0) {
+                err = "host_seed: expected seeded hits with 0 misses on token 0, got hits=" +
+                    std::to_string(info.hits) + ", misses=" + std::to_string(info.misses);
+                return TEST_FAIL;
+            }
+        }
+
+        // run 3: corrupt seed file must fall back cleanly to cold start
+        {
+            FILE * f = fopen(seed_path.c_str(), "wb");
+            if (f != nullptr) {
+                const char junk[] = "corrupt";
+                fwrite(junk, 1, sizeof(junk), f);
+                fclose(f);
+            }
+            llama_context_ptr ctx3(llama_init_from_model(model.get(), cp));
+            if (!ctx3) {
+                err = "host_seed: corrupt seed should not fail context init";
+                return TEST_FAIL;
+            }
+            if (!eval_and_check_nmse(ctx3.get(), chunks, 1, n_vocab, ref_logits, "host_seed_fallback", 1e-5, err)) {
+                return TEST_FAIL;
+            }
         }
     }
 
