@@ -20,6 +20,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -1427,6 +1428,7 @@ void common_moe_cache_fit(common_params & params) {
     auto & tbo = params.tensor_buft_overrides;
     const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
     const size_t size_user      = params.moe_cache_size;
+    const size_t host_size_user = params.moe_cache_host_size;
 
     // the params as given, if no cache can be set up
     const int32_t         n_ubatch_user  = params.n_ubatch;
@@ -1439,6 +1441,7 @@ void common_moe_cache_fit(common_params & params) {
             tbo[0] = { nullptr, nullptr };
         }
         params.moe_cache_size            = size_user;
+        params.moe_cache_host_size       = host_size_user;
         params.n_ubatch                  = n_ubatch_user;
         params.n_batch                   = n_batch_user;
         params.load_mode                 = load_mode_user;
@@ -1449,9 +1452,11 @@ void common_moe_cache_fit(common_params & params) {
 
     // without the cache first: what the model needs as it is
     measurement m;
-    params.moe_cache_size = 0;
+    params.moe_cache_size      = 0;
+    params.moe_cache_host_size = 0;
     const bool measured = measure(m);
-    params.moe_cache_size = size_user;
+    params.moe_cache_size      = size_user;
+    params.moe_cache_host_size = host_size_user;
     if (!measured) {
         return;
     }
@@ -1482,9 +1487,11 @@ void common_moe_cache_fit(common_params & params) {
             tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
         }
         tbo[0] = llm_ffn_exps_cpu_override();
-        params.moe_cache_size = 0;
+        params.moe_cache_size      = 0;
+        params.moe_cache_host_size = 0;
         const bool ok = measure(m);
-        params.moe_cache_size = size_user;
+        params.moe_cache_size      = size_user;
+        params.moe_cache_host_size = host_size_user;
         if (!ok || (room(m) <= 0 && size_user == 0)) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
@@ -1556,12 +1563,14 @@ void common_moe_cache_fit(common_params & params) {
                 continue;
             }
             ub_prev = ub;
-            params.n_ubatch       = ub;
-            params.n_batch        = std::max(b_base, ub);
-            params.moe_cache_size = 0;
+            params.n_ubatch            = ub;
+            params.n_batch             = std::max(b_base, ub);
+            params.moe_cache_size      = 0;
+            params.moe_cache_host_size = 0;
             measurement m_ub;
             bool ok = measure(m_ub);
-            params.moe_cache_size = size_user;
+            params.moe_cache_size      = size_user;
+            params.moe_cache_host_size = host_size_user;
             if (ok && size_user > 0) {
                 // a size that is given: the ubatch has to leave the margin on every device with that cache in place
                 measurement mc_ub;
@@ -1587,9 +1596,13 @@ void common_moe_cache_fit(common_params & params) {
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
     bool cuda = true;
     bool igpu = false;
+    bool mmap_support = true;
     for (ggml_backend_dev_t dev : m.devs) {
-        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
-        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        cuda         = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        igpu         = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        mmap_support = mmap_support && props.caps.mmap_support;
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
@@ -1695,6 +1708,47 @@ void common_moe_cache_fit(common_params & params) {
         }
     }
 
+    // host RAM cache: bounded pinned tier between the GPU cache and the model files when mmap'd host experts stream via direct I/O
+    std::string line_host = string_format("%zu, kept as given", (size_t) (host_size_user/MiB));
+    if (!keep.host_size) {
+        const char * env_dio = std::getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+        const bool force_dio = env_dio != nullptr && *env_dio != '\0' && std::atoi(env_dio) != 0;
+        const bool disable_dio = env_dio != nullptr && *env_dio != '\0' && std::atoi(env_dio) == 0;
+        const bool use_mmap = params.load_mode == LLAMA_LOAD_MODE_MMAP ||
+            (params.load_mode == LLAMA_LOAD_MODE_AUTO && mmap_support);
+        const int64_t ram_other  = (host_model - host_experts) + (int64_t) (m_cache.mem.back().context + m_cache.mem.back().compute);
+        const int64_t ram_after  = std::max<int64_t>(0, ram_avail - ram_other);
+        const int64_t ram_margin = std::max<int64_t>(4096*MiB, ram_avail/5);
+        const bool need_host = !igpu && !pinned && use_mmap && host_experts >= MiB &&
+            ram_avail > 0 && !disable_dio && (force_dio || (double) host_experts > 1.2*(double) ram_after);
+        if (igpu) {
+            line_host = "0 (unified memory goes to --moe-cache-mib)";
+        } else if (pinned) {
+            line_host = "0 (host experts are already pinned in RAM)";
+        } else if (!use_mmap) {
+            line_host = "0 (not using mmap)";
+        } else if (!need_host) {
+            line_host = "0 (host experts fit in available RAM, direct I/O is off)";
+        } else {
+            const int64_t host_room = ram_avail - ram_other - ram_margin;
+            if (host_room < 512*MiB) {
+                line_host = string_format("0 (less than 512 MiB of RAM left after %" PRId64 " MiB margin)", ram_margin/MiB);
+            } else {
+                const size_t pick = (size_t) (std::min(host_room, host_experts)/MiB)*(size_t) MiB;
+                params.moe_cache_host_size = pick;
+                measurement mc;
+                if (measure(mc) && fits(mc)) {
+                    m_cache = mc;
+                    line_host = string_format("%zu (%" PRId64 " free RAM - %" PRId64 " host overhead - %" PRId64 " margin, at most %" PRId64 " MiB of host experts)",
+                        pick/(size_t) MiB, ram_avail/MiB, ram_other/MiB, ram_margin/MiB, host_experts/MiB);
+                } else {
+                    params.moe_cache_host_size = 0;
+                    line_host = "0 (failed memory check)";
+                }
+            }
+        }
+    }
+
     std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
     if (ubatch_fit) {
         int64_t compute    = 0;
@@ -1718,8 +1772,11 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_user ? "" : "-cmoe ",
-        (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
+    LOG_INF("%s:   --moe-cache-host-mib   : %s\n", __func__, line_host.c_str());
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu%s --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s\n", __func__, placement_user ? "" : "-cmoe ",
+        (size_t) (params.moe_cache_size/MiB),
+        params.moe_cache_host_size > 0 ? string_format(" --moe-cache-host-mib %zu", (size_t) (params.moe_cache_host_size/MiB)).c_str() : "",
+        (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
         params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "");
     if (tune_hint) {

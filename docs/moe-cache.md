@@ -57,6 +57,7 @@ build/bin/llama-server -m model.gguf --moe-cache-fit
 | `--moe-cache-cpu-share` | not picked, it stays 0 unless you give it: whether the CPU helps with the misses depends on the machine. While the cache holds less than half of the host experts during generation, with the compute buffers that it uses, the log names the script below, which measures it. Not on an integrated GPU, and not when the host experts do not fit in the available RAM |
 | `--threads`, `--threads-batch` | lowered to the number of CPUs minus 2, if they are higher, a `--moe-cache-cpu-share` is given and it can run within the graph |
 | `--moe-cache-mib` | the free device memory minus the model, the context, the compute buffers and the margin of `--fit-target`. With several devices the cache splits its size among them like the layers, by `--tensor-split` if it is given and by their free memory otherwise: the size is the largest that leaves the margin on each of them |
+| `--moe-cache-host-mib` | when the host experts are mmap'd, not pinned in RAM and read with direct I/O (not on an integrated GPU), the available RAM minus the non-expert host weights, host context and compute buffers and a margin (at least 4 GiB or 20% of available RAM), capped at the host experts; 0 otherwise or if less than 512 MiB remains |
 
 The CPU share is not measured when the model is loaded: the best value is higher when the RAM is fast against the link to the device, lower when it is slow, and 0 on some machines. The script below measures it, with the lookup on the host.
 
