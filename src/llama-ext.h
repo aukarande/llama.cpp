@@ -176,6 +176,7 @@ struct llama_test_moe_cache_host_info {
     int32_t n_slots;  // total host slots across cached groups
     size_t  hits;
     size_t  misses;
+    size_t  demotes;
 };
 
 LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);

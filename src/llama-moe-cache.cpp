@@ -80,6 +80,8 @@ struct moe_cache_lru {
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
+    std::vector<uint32_t> slot_pin; // [n_slots] slot_pin[s] == slot_pin_gen if slot s is pinned in this pass
+    uint32_t slot_pin_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
@@ -122,6 +124,8 @@ struct moe_cache_lru {
         head[0] = 0;
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
+        slot_pin.assign(n_slots, 0);
+        slot_pin_gen = 0;
         n_filled = 0;
     }
 
@@ -213,21 +217,19 @@ struct moe_cache_lru {
         return seen[key_expert(key)] == seen_gen;
     }
 
-    // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il) const {
-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
-                return s;
-            }
-        }
-        return -1;
-    }
-
-    int32_t victim_or_neg1(int32_t il) const {
+    // pick an empty or coldest unpinned slot across all lists, or -1 if all slots are pinned
+    template <typename Pred>
+    int32_t victim_where(Pred && is_pinned) const {
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
+            int32_t s = -1;
+            for (int32_t cur = head[c]; cur >= 0; cur = next[cur]) {
+                if (!is_pinned(cur)) {
+                    s = cur;
+                    break;
+                }
+            }
             if (s < 0) {
                 continue;
             }
@@ -235,7 +237,7 @@ struct moe_cache_lru {
             if (key < 0) {
                 return s; // unused slot
             }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
+            const int64_t age   = std::max<int64_t>(0, clock[key_layer(key)] - last_use[key]);
             const double  score = std::ldexp((double) age, -c); // age/2^class
             if (score > res_score) {
                 res       = s;
@@ -243,6 +245,14 @@ struct moe_cache_lru {
             }
         }
         return res;
+    }
+
+    int32_t victim_or_neg1(int32_t il) const {
+        return victim_where([&](int32_t s) { return is_selected(il, key_of[s]); });
+    }
+
+    int32_t victim_unpinned() const {
+        return victim_where([&](int32_t s) { return slot_pin[s] == slot_pin_gen; });
     }
 
     int32_t victim(int32_t il) const {
@@ -258,15 +268,24 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    struct eviction {
+        int32_t il;
+        int32_t expert;
+        int32_t slot;
+    };
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, std::vector<eviction> * evicted = nullptr) {
         fills.clear();
         cpu.clear();
+        if (evicted != nullptr) {
+            evicted->clear();
+        }
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -350,7 +369,12 @@ struct moe_cache_lru {
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                const int32_t old_il = key_layer(key_of[s]);
+                const int32_t old_e  = key_expert(key_of[s]);
+                slot_map[old_il][old_e] = empty;
+                if (evicted != nullptr) {
+                    evicted->push_back({ old_il, old_e, s });
+                }
             } else {
                 n_filled++;
             }
@@ -362,6 +386,62 @@ struct moe_cache_lru {
         }
         clock[il] += n_tokens;
         return true;
+    }
+
+    void begin_pin() {
+        if (++slot_pin_gen == 0) {
+            std::fill(slot_pin.begin(), slot_pin.end(), 0);
+            slot_pin_gen = 1;
+        }
+    }
+
+    void pin_slot(int32_t s) {
+        if (s >= 0 && s < n_slots) {
+            slot_pin[s] = slot_pin_gen;
+        }
+    }
+
+    // free slot s and prepend to head[0] so empty slots stay at the front of list 0
+    void release(int32_t s) {
+        GGML_ASSERT(s >= 0 && s < n_slots && key_of[s] >= 0);
+        const int32_t key = key_of[s];
+        slot_map[key_layer(key)][key_expert(key)] = empty;
+        key_of[s] = -1;
+        n_filled--;
+        const int8_t c = list_of[s];
+        if (prev[s] >= 0) { next[prev[s]] = next[s]; } else { head[c] = next[s]; }
+        if (next[s] >= 0) { prev[next[s]] = prev[s]; } else { tail[c] = prev[s]; }
+        prev[s] = -1;
+        next[s] = head[0];
+        if (head[0] >= 0) { prev[head[0]] = s; } else { tail[0] = s; }
+        head[0]    = s;
+        list_of[s] = 0;
+    }
+
+    // insert an expert evicted from the GPU into an unpinned host slot, or -1 if already cached or all slots are pinned
+    int32_t demote_host(int32_t il, int32_t e) {
+        GGML_ASSERT(il >= 0 && (size_t) il < slot_map.size() && e >= 0 && e < n_expert);
+        int32_t * slots = slot_map[il];
+        if (slots[e] < n_slots) {
+            pin_slot(slots[e]);
+            return -1;
+        }
+        const int32_t s = victim_unpinned();
+        if (s < 0) {
+            return -1;
+        }
+        if (key_of[s] >= 0) {
+            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        } else {
+            n_filled++;
+        }
+        const int32_t key = make_key(il, e);
+        use(il, key);
+        key_of[s] = key;
+        slots[e]  = s;
+        move(s, class_of(key));
+        pin_slot(s);
+        return s;
     }
 
     struct host_result {
@@ -1269,6 +1349,7 @@ struct llama_moe_cache::impl {
             ggml_backend_buffer_type_t buft        = nullptr;
             int32_t                    n_slots     = 0;
             int32_t                    chunk_slots = 0; // max slots per chunk
+            bool                       exclusive   = false;
             std::vector<size_t>        proj_bytes;      // [n_proj] bytes per expert
             std::vector<ram_chunk>     chunks;
             moe_cache_lru              lru;
@@ -1320,6 +1401,8 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     stats stats_host;  // host RAM cache hits, misses and filled bytes
+    size_t host_demotes      = 0;
+    size_t host_demote_bytes = 0;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1332,6 +1415,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    std::vector<moe_cache_lru::eviction> evicted;
 
     std::vector<int32_t> host_req;
     std::vector<moe_cache_lru::host_result> host_res;
@@ -1342,6 +1426,7 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     size_t host_size = 0;
+    enum llama_moe_cache_host_mode host_mode = LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE;
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1441,9 +1526,9 @@ struct llama_moe_cache::impl {
     int32_t n_layer_main = 0; // without the nextn layers
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
-            size_t size, float cpu_share, size_t host_size) :
+            size_t size, float cpu_share, size_t host_size, enum llama_moe_cache_host_mode host_mode) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            host_size(host_size), n_layer_main((int32_t) model.hparams.n_layer()) {
+            host_size(host_size), host_mode(host_mode), n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1862,16 +1947,19 @@ struct llama_moe_cache::impl {
             if (has_host_cache()) {
                 int32_t n_groups    = 0;
                 int32_t total_slots = 0;
+                bool    any_excl    = false;
                 for (const group & g : groups) {
                     if (g.ram.n_slots > 0) {
                         n_groups++;
                         total_slots += g.ram.n_slots;
+                        any_excl = any_excl || g.ram.exclusive;
                     }
                 }
                 const char * mem_kind = buf_ram_pinned_bytes > 0 && buf_ram_pageable_bytes == 0 ? "pinned" :
                                         buf_ram_pinned_bytes == 0 ? "pageable" : "mixed pinned/pageable";
-                LLAMA_LOG_INFO("%s: host RAM MoE cache size = %8.2f MiB (%s, %d slots in %d %s, direct I/O %s)\n",
-                    __func__, buf_ram_size/1024.0/1024.0, mem_kind, total_slots, n_groups, n_groups == 1 ? "group" : "groups", reader ? "on" : "off");
+                LLAMA_LOG_INFO("%s: host RAM MoE cache size = %8.2f MiB (%s, %s, %d slots in %d %s, direct I/O %s)\n",
+                    __func__, buf_ram_size/1024.0/1024.0, mem_kind, any_excl ? "exclusive" : "inclusive",
+                    total_slots, n_groups, n_groups == 1 ? "group" : "groups", reader ? "on" : "off");
                 for (const group & g : groups) {
                     if (g.ram.n_slots > 0) {
                         LLAMA_LOG_INFO("%s: host RAM %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
@@ -2214,8 +2302,19 @@ struct llama_moe_cache::impl {
                 lo = n_alloc*chunk_slots;
                 g.ram.chunks.resize((size_t) n_alloc);
             }
-            g.ram_ig      = (int32_t) gp.ig;
-            g.ram.n_slots = lo;
+            g.ram_ig        = (int32_t) gp.ig;
+            g.ram.n_slots   = lo;
+            g.ram.exclusive = host_mode == LLAMA_MOE_CACHE_HOST_MODE_EXCLUSIVE;
+            if (g.ram.exclusive) {
+                const char * bname = ggml_backend_name(devices[g.id].backend);
+                // Metal get_tensor_async requires 16 KiB page-aligned pointer and size (newBufferWithBytesNoCopy)
+                if (bname != nullptr && strncmp(bname, "Metal", 5) == 0) {
+                    g.ram.exclusive = false;
+                    if (!no_alloc) {
+                        LLAMA_LOG_WARN("%s: exclusive host RAM MoE cache is not supported on %s, falling back to inclusive\n", __func__, bname);
+                    }
+                }
+            }
             g.ram.lru.init_owned((int32_t) layers.size(), n_expert, lo);
         }
 
@@ -3002,6 +3101,35 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // enqueue coalesced GPU uploads for host RAM hits in host_res
+    size_t upload_host_hits(ggml_backend_t backend, const layer & l, const group & g, const group & hg) const {
+        size_t uploaded = 0;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            ggml_tensor * bank       = g.banks[ip];
+            const size_t expert_size = l.experts[ip]->nb[2];
+            for (size_t i = 0; i < fills.size(); ) {
+                if (host_res[i].miss || host_res[i].slot < 0) {
+                    ++i;
+                    continue;
+                }
+                const int32_t hslot = host_res[i].slot;
+                const int32_t chunk = hslot / hg.ram.chunk_slots;
+                size_t n = 1;
+                while (i + n < fills.size() &&
+                        !host_res[i + n].miss &&
+                        host_res[i + n].slot == hslot + (int32_t) n &&
+                        (hslot + (int32_t) n) / hg.ram.chunk_slots == chunk &&
+                        fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(backend, bank, hg.ram.slot_ptr(ip, hslot), (size_t) fills[i].slot*expert_size, n*expert_size);
+                uploaded += n*expert_size;
+                i += n;
+            }
+        }
+        return uploaded;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -3063,8 +3191,11 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+        group & hg = host_group(l.ig);
+        const bool use_exclusive = hg.ram.n_slots > 0 && hg.ram.exclusive && !is_borrowed(l.ig);
+
         size_t n_hit = 0;
-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, use_exclusive ? &evicted : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -3080,10 +3211,56 @@ struct llama_moe_cache::impl {
         }
 
         size_t bytes = 0;
-        group & hg = host_group(l.ig);
         const bool host_active = hg.ram.n_slots > 0 && !fills.empty();
         bool has_bypass = !host_active;
-        if (host_active) {
+        if (host_active && use_exclusive) {
+            const int32_t il_key = host_layer_key(pil);
+            hg.ram.lru.begin_pin();
+
+            host_res.clear();
+            host_res.reserve(fills.size());
+            int32_t * hslots = hg.ram.lru.slot_map[il_key];
+            for (const auto & f : fills) {
+                const int32_t key = hg.ram.lru.make_key(il_key, f.expert);
+                hg.ram.lru.use(il_key, key);
+                const int32_t s = hslots[f.expert];
+                if (s < hg.ram.lru.n_slots) {
+                    hg.ram.lru.move(s, hg.ram.lru.class_of(key));
+                    hg.ram.lru.pin_slot(s);
+                    host_res.push_back({ f.expert, s, false });
+                    stats_host.hits++;
+                } else {
+                    host_res.push_back({ f.expert, -1, true });
+                    has_bypass = true;
+                    stats_host.misses++;
+                }
+            }
+            hg.ram.lru.clock[il_key] += n_tokens;
+
+            // demote GPU victims to unpinned RAM slots before H2D overwrites their GPU slots on the same stream
+            for (const auto & v : evicted) {
+                const int32_t v_il = host_layer_key(v.il);
+                const int32_t hs   = hg.ram.lru.demote_host(v_il, v.expert);
+                if (hs < 0) {
+                    continue;
+                }
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    ggml_tensor * bank       = g.banks[ip];
+                    const size_t expert_size = bank->nb[2];
+                    ggml_backend_tensor_get_async(backend, bank, hg.ram.slot_ptr(ip, hs), (size_t) v.slot*expert_size, expert_size);
+                    host_demote_bytes += expert_size;
+                }
+                host_demotes++;
+            }
+
+            // upload RAM hits to GPU, then release their host slots so VRAM and RAM stay disjoint
+            bytes += upload_host_hits(backend, l, g, hg);
+            for (const auto & r : host_res) {
+                if (r.slot >= 0) {
+                    hg.ram.lru.release(r.slot);
+                }
+            }
+        } else if (host_active) {
             const int32_t il_key = host_layer_key(pil);
 
             host_req.clear();
@@ -3099,29 +3276,7 @@ struct llama_moe_cache::impl {
             stats_host.misses += n_host_miss;
 
             // enqueue GPU uploads for RAM hits first so H2D overlaps with disk reads of misses
-            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                ggml_tensor * bank       = g.banks[ip];
-                const size_t expert_size = l.experts[ip]->nb[2];
-                for (size_t i = 0; i < fills.size(); ) {
-                    if (host_res[i].miss || host_res[i].slot < 0) {
-                        ++i;
-                        continue;
-                    }
-                    const int32_t hslot = host_res[i].slot;
-                    const int32_t chunk = hslot / hg.ram.chunk_slots;
-                    size_t n = 1;
-                    while (i + n < fills.size() &&
-                            !host_res[i + n].miss &&
-                            host_res[i + n].slot == hslot + (int32_t) n &&
-                            (hslot + (int32_t) n) / hg.ram.chunk_slots == chunk &&
-                            fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                        n++;
-                    }
-                    ggml_backend_tensor_set_async(backend, bank, hg.ram.slot_ptr(ip, hslot), fills[i].slot*expert_size, n*expert_size);
-                    bytes += n*expert_size;
-                    i += n;
-                }
-            }
+            bytes += upload_host_hits(backend, l, g, hg);
 
             // fill RAM misses and pipeline each completed piece straight to the GPU bank
             host_reads.clear();
@@ -3649,8 +3804,14 @@ struct llama_moe_cache::impl {
         if (has_host_cache()) {
             const size_t n = stats_host.hits + stats_host.misses;
             if (n > 0) {
-                LLAMA_LOG_INFO("llama_moe_cache: host RAM: hits = %zu, misses = %zu, hit rate = %.2f%%, filled = %.2f MiB\n",
-                    stats_host.hits, stats_host.misses, 100.0*stats_host.hits/n, stats_host.bytes/1024.0/1024.0);
+                if (host_demotes > 0) {
+                    LLAMA_LOG_INFO("llama_moe_cache: host RAM: hits = %zu, misses = %zu, hit rate = %.2f%%, filled = %.2f MiB, demoted = %zu (%.2f MiB)\n",
+                        stats_host.hits, stats_host.misses, 100.0*stats_host.hits/n, stats_host.bytes/1024.0/1024.0,
+                        host_demotes, host_demote_bytes/1024.0/1024.0);
+                } else {
+                    LLAMA_LOG_INFO("llama_moe_cache: host RAM: hits = %zu, misses = %zu, hit rate = %.2f%%, filled = %.2f MiB\n",
+                        stats_host.hits, stats_host.misses, 100.0*stats_host.hits/n, stats_host.bytes/1024.0/1024.0);
+                }
             }
         }
         if (reader) {
@@ -3666,8 +3827,8 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
-        size_t size, float cpu_share, size_t host_size) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, host_size)) {
+        size_t size, float cpu_share, size_t host_size, enum llama_moe_cache_host_mode host_mode) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, host_size, host_mode)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -4003,8 +4164,9 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
             res.n_slots += g.ram.n_slots;
         }
     }
-    res.hits   = pimpl->stats_host.hits;
-    res.misses = pimpl->stats_host.misses;
+    res.hits    = pimpl->stats_host.hits;
+    res.misses  = pimpl->stats_host.misses;
+    res.demotes = pimpl->host_demotes;
     return res;
 }
 

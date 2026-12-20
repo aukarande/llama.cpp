@@ -405,6 +405,7 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_host_size = params.moe_cache_host_size;
+    cparams.moe_cache_host_mode = params.moe_cache_host_mode;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -662,7 +663,7 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft,
-                cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
+                cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size, cparams.moe_cache_host_mode);
         } else {
             if (cparams.moe_cache_host_size > 0) {
                 LLAMA_LOG_WARN("%s: moe_cache_host_size requires moe_cache_size > 0, host RAM MoE cache is disabled\n", __func__);
@@ -4921,6 +4922,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_host_size         =*/ 0,
+        /*.moe_cache_host_mode         =*/ LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

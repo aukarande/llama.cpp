@@ -106,6 +106,7 @@ int main(int argc, char ** argv) {
     // the MoE cache is only used by the target context
     params.moe_cache_size      = 0;
     params.moe_cache_host_size = 0;
+    params.moe_cache_host_mode = LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE;
 
     auto llama_init_dft = common_init_from_params(params);
 

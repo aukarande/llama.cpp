@@ -1227,17 +1227,22 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
     }
 
     struct cfg {
-        const char * name;
-        size_t       host_size;
-        bool         expect_enabled;
-        bool         expect_hits;
-        bool         check_no_alloc;
+        const char *                   name;
+        size_t                         host_size;
+        enum llama_moe_cache_host_mode host_mode;
+        bool                           expect_enabled;
+        bool                           expect_hits;
+        bool                           expect_demotes;
+        bool                           check_no_alloc;
     };
+    const bool is_metal = strncmp(ggml_backend_dev_name(dev), "Metal", 5) == 0;
     // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
     const cfg configs[] = {
-        { "lru",       16*1024*1024, true,  true,  true  },
-        { "overflow",      768*1024, true,  false, false },
-        { "too_small",      16*1024, false, false, false },
+        { "lru",           16*1024*1024, LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE, true,  true,  false,     true  },
+        { "overflow",          768*1024, LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE, true,  false, false,     false },
+        { "too_small",          16*1024, LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE, false, false, false,     false },
+        { "excl_lru",      16*1024*1024, LLAMA_MOE_CACHE_HOST_MODE_EXCLUSIVE, true,  true,  !is_metal, true  },
+        { "excl_overflow",     768*1024, LLAMA_MOE_CACHE_HOST_MODE_EXCLUSIVE, true,  false, !is_metal, false },
     };
 
     const size_t ref_host_ctx_bytes = sum_host_context_bytes(ctx_ref.get());
@@ -1245,6 +1250,7 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
     for (const cfg & c : configs) {
         llama_context_params cp = cp_base;
         cp.moe_cache_host_size  = c.host_size;
+        cp.moe_cache_host_mode  = c.host_mode;
 
         size_t noalloc_host_ctx_bytes = 0;
         if (c.check_no_alloc) {
@@ -1292,6 +1298,14 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         }
         if (c.expect_hits && info.hits == 0) {
             err = std::string(c.name) + ": expected host RAM cache hits, got 0";
+            return TEST_FAIL;
+        }
+        if (c.expect_demotes && info.demotes == 0) {
+            err = std::string(c.name) + ": expected host RAM cache demotes, got 0";
+            return TEST_FAIL;
+        }
+        if (!c.expect_demotes && info.demotes != 0) {
+            err = std::string(c.name) + ": expected 0 host RAM cache demotes, got " + std::to_string(info.demotes);
             return TEST_FAIL;
         }
     }

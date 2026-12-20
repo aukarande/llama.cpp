@@ -2891,6 +2891,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_HOST_MIB"));
     add_opt(common_arg(
+        {"--moe-cache-host-mode"}, "MODE",
+        "host RAM MoE cache mode (default: incl)\n"
+        "- incl: keep copies in host RAM alongside the GPU cache\n"
+        "- excl: move evicted GPU experts to host RAM instead of duplicating them\n",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "incl") { params.moe_cache_host_mode = LLAMA_MOE_CACHE_HOST_MODE_INCLUSIVE; }
+            else if (value == "excl") { params.moe_cache_host_mode = LLAMA_MOE_CACHE_HOST_MODE_EXCLUSIVE; }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_HOST_MODE"));
+    add_opt(common_arg(
         {"--moe-cache-fit"},
         "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
