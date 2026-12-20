@@ -1233,9 +1233,10 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         bool         expect_hits;
         bool         check_no_alloc;
     };
-    // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
+    // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, tight gets ~28 slots (eviction + admission bypass), overflow gets 2 slots
     const cfg configs[] = {
         { "lru",       16*1024*1024, true,  true,  true  },
+        { "tight",      8*1024*1024, true,  true,  false },
         { "overflow",      768*1024, true,  false, false },
         { "too_small",      16*1024, false, false, false },
     };

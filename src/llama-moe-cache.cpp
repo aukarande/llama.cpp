@@ -52,13 +52,15 @@ namespace {
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
 // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
 struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
-    static constexpr float crf_half_life = 128.0f; // tokens
-    static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
+    static constexpr int   n_class            = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+    static constexpr float crf_half_life      = 128.0f; // tokens
+    static constexpr float host_crf_half_life = 512.0f; // tokens, longer window for the host RAM tier
+    static constexpr int   n_decay            = 8192; // the decay of a CRF is 0 for the device from this many tokens on
 
-    int32_t n_expert = 0;
-    int32_t n_slots  = 0;
-    int32_t empty    = 0; // slot of the experts that are not cached
+    int32_t n_expert  = 0;
+    int32_t n_slots   = 0;
+    int32_t empty     = 0; // slot of the experts that are not cached
+    float   half_life = crf_half_life;
 
     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
     // the experts computed on the CPU read zero slots after the cached ones on the device
@@ -97,6 +99,7 @@ struct moe_cache_lru {
 
     void init_owned(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         init(n_layer, n_expert, n_slots);
+        half_life = host_crf_half_life;
         owned_slots.assign((size_t) n_layer*n_expert, empty);
         for (int32_t il = 0; il < n_layer; ++il) {
             slot_map[il] = owned_slots.data() + (size_t) il*n_expert;
@@ -172,10 +175,14 @@ struct moe_cache_lru {
         return std::exp2(-d/crf_half_life);
     }
 
+    float decay_for(int64_t d) const {
+        return std::exp2(-d/half_life);
+    }
+
     // an unused key gets 1 because crf[key] is 0 prior to first use
     // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
     void use(int32_t il, int32_t key) {
-        crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
+        crf[key]      = std::fma(crf[key], decay_for(clock[il] - last_use[key]), 1.0f);
         last_use[key] = clock[il];
     }
 
@@ -432,12 +439,18 @@ struct moe_cache_lru {
             if (s < 0) {
                 continue;
             }
+            const int32_t key = make_key(il, r.expert);
             if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                const int32_t vkey  = key_of[s];
+                const int32_t vil   = key_layer(vkey);
+                const float   v_crf = crf[vkey]*decay_for(clock[vil] - last_use[vkey]);
+                if (crf[key] < v_crf) {
+                    continue; // victim is hotter: bypass host RAM and upload directly to GPU
+                }
+                slot_map[vil][key_expert(vkey)] = empty;
             } else {
                 n_filled++;
             }
-            const int32_t key = make_key(il, r.expert);
             key_of[s]       = key;
             slots[r.expert] = s;
             move(s, class_of(key));

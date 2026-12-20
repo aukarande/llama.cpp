@@ -39,7 +39,7 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 When a model does not fit in RAM, `--moe-cache-host-mib N` adds a bounded LRU host RAM tier between the GPU cache and the model files. The budget is split across the cached layer groups (matching the GPU cache) into pooled slots allocated in pinned host memory (falling back to pageable CPU memory).
 
 - On a GPU cache miss that hits the host RAM cache, the expert is uploaded from its pinned host slot with no disk read.
-- On a host RAM miss, all missing experts of the layer are fetched in parallel into LRU victim slots (via direct I/O when active, or `memcpy` otherwise) before uploading to the GPU. All experts requested in the same pass are protected from evicting each other.
+- On a host RAM miss, all missing experts of the layer are fetched in parallel into LRU victim slots (via direct I/O when active, or `memcpy` otherwise) before uploading to the GPU. All experts requested in the same pass are protected from evicting each other. Once the host RAM cache is full, a miss whose decayed LRFU score is lower than the victim's bypasses host RAM and uploads directly to the GPU.
 
 ## Picking the arguments
 
