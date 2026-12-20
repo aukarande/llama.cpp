@@ -40,6 +40,7 @@ When a model does not fit in RAM, `--moe-cache-host-mib N` adds a bounded LRU ho
 
 - On a GPU cache miss that hits the host RAM cache, the expert is uploaded from its pinned host slot with no disk read.
 - On a host RAM miss, all missing experts of the layer are fetched in parallel into LRU victim slots (via direct I/O when active, or `memcpy` otherwise) before uploading to the GPU. All experts requested in the same pass are protected from evicting each other.
+- With `--moe-cache-cpu-share F`, the misses left to the CPU also hit and fill the host RAM cache (via direct I/O on a miss) instead of reading the model file through mmap.
 
 ## Picking the arguments
 

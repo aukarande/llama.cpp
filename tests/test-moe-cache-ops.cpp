@@ -1122,24 +1122,29 @@ static size_t sum_host_context_bytes(const llama_context * ctx) {
 
 static bool eval_and_check_nmse(
         llama_context * ctx, const uint32_t * chunks, size_t n_chunks, int n_vocab,
-        const std::vector<std::vector<float>> & ref_logits, const char * name, double max_nmse, std::string & err) {
-    int pos = 0;
+        const std::vector<std::vector<float>> * ref_logits, llama_context * ctx_ref,
+        const char * name, double max_nmse, std::string & err, int pos = 0) {
     for (size_t ic = 0; ic < n_chunks; ++ic) {
         const uint32_t n = chunks[ic];
-        common_batch batch(ctx);
-        for (uint32_t i = 0; i < n; ++i) {
-            batch.add((pos + i) % n_vocab, pos + i, 0, true);
-        }
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-            err = std::string(name) + ": decode failed at position " + std::to_string(pos);
-            return false;
+        for (llama_context * cur : { ctx_ref, ctx }) {
+            if (!cur) {
+                continue;
+            }
+            common_batch batch(cur);
+            for (uint32_t i = 0; i < n; ++i) {
+                batch.add((pos + i) % n_vocab, pos + i, 0, true);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = std::string(name) + ": decode failed at position " + std::to_string(pos);
+                return false;
+            }
         }
         double error = 0.0;
         double norm  = 0.0;
         for (uint32_t i = 0; i < n; ++i) {
             const float * out = llama_get_logits_ith(ctx, i);
-            const float * r   = ref_logits[pos + i].data();
-            if (!out) {
+            const float * r   = ctx_ref ? llama_get_logits_ith(ctx_ref, i) : (*ref_logits)[pos + i].data();
+            if (!out || !r) {
                 err = std::string(name) + ": missing logits";
                 return false;
             }
@@ -1229,15 +1234,18 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
     struct cfg {
         const char * name;
         size_t       host_size;
+        float        cpu_share;
         bool         expect_enabled;
         bool         expect_hits;
         bool         check_no_alloc;
     };
     // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
     const cfg configs[] = {
-        { "lru",       16*1024*1024, true,  true,  true  },
-        { "overflow",      768*1024, true,  false, false },
-        { "too_small",      16*1024, false, false, false },
+        { "lru",                16*1024*1024, 0.0f, true,  true,  true  },
+        { "overflow",               768*1024, 0.0f, true,  false, false },
+        { "too_small",               16*1024, 0.0f, false, false, false },
+        { "cpu_share",          16*1024*1024, 0.5f, true,  true,  true  },
+        { "cpu_share_overflow",     768*1024, 0.5f, true,  false, false },
     };
 
     const size_t ref_host_ctx_bytes = sum_host_context_bytes(ctx_ref.get());
@@ -1245,6 +1253,7 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
     for (const cfg & c : configs) {
         llama_context_params cp = cp_base;
         cp.moe_cache_host_size  = c.host_size;
+        cp.moe_cache_cpu_share  = c.cpu_share;
 
         size_t noalloc_host_ctx_bytes = 0;
         if (c.check_no_alloc) {
@@ -1273,7 +1282,7 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
             }
         }
 
-        if (!eval_and_check_nmse(ctx.get(), chunks, std::size(chunks), n_vocab, ref_logits, c.name, 1e-5, err)) {
+        if (!eval_and_check_nmse(ctx.get(), chunks, std::size(chunks), n_vocab, &ref_logits, nullptr, c.name, 1e-5, err)) {
             return TEST_FAIL;
         }
 
@@ -1292,6 +1301,37 @@ static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
         }
         if (c.expect_hits && info.hits == 0) {
             err = std::string(c.name) + ": expected host RAM cache hits, got 0";
+            return TEST_FAIL;
+        }
+    }
+
+    // cpu_share = 1.0 after GPU cache fills: every decode miss goes to CPU (fills is empty) and still hits host RAM
+    if (!copies_host_experts(dev, 1)) {
+        const uint32_t share_chunks[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+        llama_context_params cp_share_ref = cp_base;
+        cp_share_ref.moe_cache_size       = 2*1024*1024;
+        llama_context_params cp_share     = cp_share_ref;
+        cp_share.moe_cache_host_size      = 16*1024*1024;
+        cp_share.moe_cache_cpu_share      = 1.0f;
+
+        llama_context_ptr ctx_share_ref(llama_init_from_model(model.get(), cp_share_ref));
+        llama_context_ptr ctx_share(llama_init_from_model(model.get(), cp_share));
+        if (!ctx_share_ref || !ctx_share) {
+            err = "cpu_share_full: failed to create contexts";
+            return TEST_FAIL;
+        }
+
+        if (!eval_and_check_nmse(ctx_share.get(), share_chunks, 4, n_vocab, nullptr, ctx_share_ref.get(), "cpu_share_full", 1e-5, err, 0)) {
+            return TEST_FAIL;
+        }
+        const size_t hits_after_fill = llama_test_get_moe_cache_host_info(ctx_share.get()).hits;
+        if (!eval_and_check_nmse(ctx_share.get(), share_chunks + 4, 8, n_vocab, nullptr, ctx_share_ref.get(), "cpu_share_full", 1e-5, err, 4)) {
+            return TEST_FAIL;
+        }
+        const auto info = llama_test_get_moe_cache_host_info(ctx_share.get());
+        if (info.hits <= hits_after_fill) {
+            err = "cpu_share_full: expected post-fill CPU-share host RAM hits > " + std::to_string(hits_after_fill) +
+                ", got " + std::to_string(info.hits);
             return TEST_FAIL;
         }
     }
